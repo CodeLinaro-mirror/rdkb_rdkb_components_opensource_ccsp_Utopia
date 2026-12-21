@@ -29,6 +29,7 @@
 #include <signal.h>
 #include "syscfg/syscfg.h"
 #include "sysevent/sysevent.h"
+#include "secure_wrapper.h"
 #include "util.h"
 
 #define PROG_NAME "SERVICE-DDNS"
@@ -475,18 +476,15 @@ static int ddns_update_server(struct serv_ddns *sdd)
 {
     char buf[64];
     char command[1024];
-    char *cmd;
     int ret;
     int fd;
-    char client_password[64 * 3]; /* raw value from syscfg may expand upto 3x if URL encoded */
-    char username_encoded[64 * 3];
-    char hostname_encoded[64 * 3];
-    char wan_ipaddr_encoded[24 * 3];
+    char client_password[sizeof(sdd->client.password) * 3];
+    char username_encoded[sizeof(sdd->client.username) * 3];
+    char hostname_encoded[sizeof(sdd->hostname.name) * 3];
+    char wan_ipaddr_encoded[sizeof(sdd->wan_conf.wan_ipaddr) * 3];
     FILE *output_file;
 
     fd = open("/var/run/updating_ddns_server.txt", O_CREAT, 0644);
-
-    syscfg_set(NULL, "wan_last_ipaddr", sdd->wan_conf.wan_ipaddr);
 
     if( fd == -1)
     {
@@ -516,19 +514,6 @@ static int ddns_update_server(struct serv_ddns *sdd)
     urlencoder(hostname_encoded, sdd->hostname.name, sizeof(hostname_encoded));
     urlencoder(wan_ipaddr_encoded, sdd->wan_conf.wan_ipaddr, sizeof(wan_ipaddr_encoded));
 
-    /* High_020/High_023: reject apostrophes and shell-quote Basic Auth usernames
-       to prevent shell command injection and curl argument splitting. */
-    if ((sdd->server.array_index == DYNDNS || sdd->server.array_index == AFRAID) &&
-        strchr(sdd->client.username, '\'') != NULL)
-    {
-        fprintf(stderr, "%s: invalid quote in DDNS username\n", __FUNCTION__);
-        sdd->client.lasterror = AUTHENTICATION_ERROR;
-        strncpy(sdd->client.connection_msg, "error-auth", sizeof(sdd->client.connection_msg));
-        ret = -1;
-        unlink("/var/run/updating_ddns_server.txt");
-        goto EXIT;
-    }
-
     /* Read and encode password (except for duckdns, which does not use a password) */
     if (sdd->server.array_index != DUCKDNS)
     {
@@ -543,36 +528,25 @@ static int ddns_update_server(struct serv_ddns *sdd)
         urlencoder(client_password, sdd->client.password, sizeof(client_password));
     }
 
-    /* create the curl command to update IP address */
-    cmd = command;
     sprintf(buf, "/var/tmp/ipupdate.%s", sdd->server.name);
-    cmd += sprintf(cmd, "/usr/bin/curl --interface erouter0 -o %s ", buf);
+    syscfg_set(NULL, "wan_last_ipaddr", sdd->wan_conf.wan_ipaddr);
+    unlink(buf);
 
+    /* v_secure_system() runs curl without a shell and passes each %s as a single
+       argument, so raw credentials go to --user; only URL values are percent-encoded. */
     if (sdd->server.array_index == CHANGEIP)
-        cmd += sprintf(cmd, "--url 'http://nic.changeip.com/nic/update?u=%s&p=%s&hostname=%s&ip=%s'", username_encoded, client_password, hostname_encoded, wan_ipaddr_encoded);
+        ret = v_secure_system("/usr/bin/curl --interface erouter0 -o %s --url 'http://nic.changeip.com/nic/update?u=%s&p=%s&hostname=%s&ip=%s' --trace-ascii " TRACE_FILE " >/dev/null 2>&1", buf, username_encoded, client_password, hostname_encoded, wan_ipaddr_encoded);
     else if (sdd->server.array_index == NOIP)
-    {
-        urlencoder(username_encoded, sdd->client.username, sizeof(username_encoded));
-        cmd += sprintf(cmd, "--url 'http://%s:%s@dynupdate.no-ip.com/nic/update?hostname=%s&myip=%s'", username_encoded, client_password, hostname_encoded, wan_ipaddr_encoded);
-    }
+        ret = v_secure_system("/usr/bin/curl --interface erouter0 -o %s --url 'http://%s:%s@dynupdate.no-ip.com/nic/update?hostname=%s&myip=%s' --trace-ascii " TRACE_FILE " >/dev/null 2>&1", buf, username_encoded, client_password, hostname_encoded, wan_ipaddr_encoded);
     else if (sdd->server.array_index == DYNDNS)
-        cmd += sprintf(cmd, "--user '%s':%s --url 'http://members.dyndns.org/nic/update?hostname=%s&myip=%s'", sdd->client.username, client_password, hostname_encoded, wan_ipaddr_encoded);
+        ret = v_secure_system("/usr/bin/curl --interface erouter0 -o %s --user '%s:%s' --url 'http://members.dyndns.org/nic/update?hostname=%s&myip=%s' --trace-ascii " TRACE_FILE " >/dev/null 2>&1", buf, sdd->client.username, sdd->client.password, hostname_encoded, wan_ipaddr_encoded);
     else if (sdd->server.array_index == DUCKDNS)
-        cmd += sprintf(cmd, "-g --insecure --url 'https://www.duckdns.org/update?domains=%s&token=%s&ip=%s&verbose=true'", hostname_encoded, username_encoded, wan_ipaddr_encoded);
+        ret = v_secure_system("/usr/bin/curl --interface erouter0 -o %s -g --insecure --url 'https://www.duckdns.org/update?domains=%s&token=%s&ip=%s&verbose=true' --trace-ascii " TRACE_FILE " >/dev/null 2>&1", buf, hostname_encoded, username_encoded, wan_ipaddr_encoded);
     else if (sdd->server.array_index == AFRAID)
-        cmd += sprintf(cmd, "--user '%s':%s --insecure --url 'https://freedns.afraid.org/nic/update?hostname=%s&myip=%s'", sdd->client.username, client_password, hostname_encoded, wan_ipaddr_encoded);
+        ret = v_secure_system("/usr/bin/curl --interface erouter0 -o %s --user '%s:%s' --insecure --url 'https://freedns.afraid.org/nic/update?hostname=%s&myip=%s' --trace-ascii " TRACE_FILE " >/dev/null 2>&1", buf, sdd->client.username, sdd->client.password, hostname_encoded, wan_ipaddr_encoded);
     else
         goto EXIT;
 
-    cmd += sprintf(cmd, " --trace-ascii %s >/dev/null 2>&1", TRACE_FILE);
-
-    fprintf(stdout, "%s: command %s\n", __FUNCTION__, command);
-
-    /* Remove output file, execute command + analyze result and
-       set syscfg ddns_client_Lasterror / sysevent ddns_return_status here
-       based on the error etc */
-    unlink(buf);
-    ret = system(command);
     fprintf(stdout, "%s: curl status for service %s is %s\n", __FUNCTION__, sdd->server.name, (ret == 0) ? "succeeded" : "failed");
 
     if (ret == 0)
